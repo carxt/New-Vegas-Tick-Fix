@@ -201,6 +201,7 @@
     <ClCompile Include="internal\Game\Bethesda\BSTimer.cpp" />
     <ClCompile Include="internal\Game\Bethesda\Interface.cpp" />
     <ClCompile Include="internal\Game\Bethesda\MemoryLevelManager.cpp" />
+    <ClCompile Include="internal\Game\Bethesda\NiObjectGarbage.cpp" />
     <ClCompile Include="internal\Game\Bethesda\StartMenu.cpp" />
     <ClCompile Include="internal\Game\Bethesda\TESMain.cpp" />
     <ClCompile Include="internal\Game\Bethesda\TimeGlobal.cpp" />
@@ -232,6 +233,7 @@
     <ClInclude Include="internal\Game\Bethesda\BSTimer.hpp" />
     <ClInclude Include="internal\Game\Bethesda\Interface.hpp" />
     <ClInclude Include="internal\Game\Bethesda\MemoryLevelManager.hpp" />
+    <ClInclude Include="internal\Game\Bethesda\NiObjectGarbage.hpp" />
     <ClInclude Include="internal\Game\Bethesda\StartMenu.hpp" />
     <ClInclude Include="internal\Game\Bethesda\TESMain.hpp" />
     <ClInclude Include="internal\Game\Bethesda\TimeGlobal.hpp" />

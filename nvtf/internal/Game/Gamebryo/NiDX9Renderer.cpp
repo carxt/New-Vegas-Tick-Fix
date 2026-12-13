@@ -1,7 +1,7 @@
 #include "NiDX9Renderer.hpp"
 
 NiDX9Renderer* NiDX9Renderer::GetSingleton() {
-	return *reinterpret_cast<NiDX9Renderer**>(0x11C73B4);
+	return *reinterpret_cast<NiDX9Renderer**>(0x11F4748);
 }
 
 // GAME - 0xE69410

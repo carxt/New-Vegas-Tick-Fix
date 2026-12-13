@@ -103,6 +103,9 @@
     <ClCompile Include="internal\Game\Gamebryo\NiCriticalSection.cpp">
       <Filter>internal\Game\Gamebryo</Filter>
     </ClCompile>
+    <ClCompile Include="internal\Game\Bethesda\NiObjectGarbage.cpp">
+      <Filter>internal\Game\Bethesda</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\nvse\nvse_version.h">
@@ -200,6 +203,9 @@
     </ClInclude>
     <ClInclude Include="internal\Game\Gamebryo\NiRTTI.hpp">
       <Filter>internal\Game\Gamebryo</Filter>
+    </ClInclude>
+    <ClInclude Include="internal\Game\Bethesda\NiObjectGarbage.hpp">
+      <Filter>internal\Game\Bethesda</Filter>
     </ClInclude>
   </ItemGroup>
   <ItemGroup>

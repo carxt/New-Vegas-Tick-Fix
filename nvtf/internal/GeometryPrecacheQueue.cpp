@@ -1,5 +1,6 @@
 #include "GeometryPrecacheQueue.hpp"
 #include "Game/Bethesda/TESMain.hpp"
+#include "Game/Bethesda/NiObjectGarbage.hpp"
 #include "Game/Gamebryo/NiDX9Renderer.hpp"
 
 #define DEBUG_PRINTS 0
@@ -13,7 +14,8 @@
 std::atomic_bool									GeometryPrecacheQueue::bIsProcessing = false;
 SRWLOCK												GeometryPrecacheQueue::kQueueLock = SRWLOCK_INIT;
 std::vector<GeometryPrecacheQueue::QueuedObject>    GeometryPrecacheQueue::kQueue;
-HANDLE 												GeometryPrecacheQueue::hThread;
+HANDLE 												GeometryPrecacheQueue::hPrecacheThread;
+DWORD 												GeometryPrecacheQueue::dwPrecacheThreadID;
 HANDLE												GeometryPrecacheQueue::hTaskEvent;
 HANDLE												GeometryPrecacheQueue::hPauseEvent;
 
@@ -23,6 +25,15 @@ NiObject* __fastcall GetModelData(const NiObject* apGeometry) {
 
 const char* __fastcall GetGeometryName(const NiObject* apGeometry) {
 	return *ThisCall<const char**>(0x413F40, apGeometry);
+}
+
+void __fastcall AddObjectToGarbage(NiObject* apObject) {
+	if (apObject->GetRefCount() <= 1) {
+		if (apObject->IsGeometry()) {
+			DEBUG_MSG("Trashing %p %s", apObject, GetGeometryName(apObject));
+		}
+		NiObjectGarbage::Add(apObject);
+	}
 }
 
 HookUtils::VirtFuncDetour kPrecacheGeometryDetour;
@@ -41,10 +52,12 @@ void GeometryPrecacheQueue::PurgeGeometryData(NiObject* apGeomData) {
 	const uint32_t uiQueueSize = kQueue.size();
 	for (uint32_t i = 0; i < uiQueueSize; ++i) {
 		QueuedObject& rObject = kQueue[i];
-		if (rObject.pGeometryData == apGeomData) {
+		if (rObject.spGeometryData == apGeomData) {
 			DEBUG_MSG("[ %08X ] Purging geometry data %p for \"%s\" from queue", dwThreadID, apGeomData, GetGeometryName(rObject.spGeometry));
+			AddObjectToGarbage(rObject.spGeometry);
+			AddObjectToGarbage(rObject.spGeometryData);
 			rObject.spGeometry = nullptr;
-			rObject.pGeometryData = nullptr;
+			rObject.spGeometryData = nullptr;
 			rObject = std::move(kQueue.back());
 			kQueue.pop_back();
 			break;
@@ -54,28 +67,25 @@ void GeometryPrecacheQueue::PurgeGeometryData(NiObject* apGeomData) {
 	ThisCall(kPurgeGeometryDataDetour, this, apGeomData);
 }
 
-void GeometryPrecacheQueue::InitHooks() {
-	if (!InitializeThread())
-		return;
-
-	kPrecacheGeometryDetour.ReplaceVirtualFunc(0x10EE5A8, &PrecacheGeometry_MT);
-	HookUtils::WriteRelJump(0xE74120, &PerformPrecache_MT);
-
-	kPurgeGeometryDataDetour.ReplaceVirtualFunc(0x10EE5AC, &PurgeGeometryData);
-
-	HookUtils::ReplaceCall(0x86FF94, &StopProcessing);
-	HookUtils::ReplaceCall(0x870594, &StartProcessing);
-}
-
 bool GeometryPrecacheQueue::PrecacheGeometry_MT(NiObject* apGeometry, uint32_t auiBonesPerPartition, uint32_t auiBonesPerVertex, NiD3DShaderDeclaration* apShaderDeclaration) {
 	if (!apGeometry || !apGeometry->IsTriBasedGeometry()) [[unlikely]]
 		return false;
 
+	constexpr uint32_t IMMEDIATE_FLAG_BIT = 31;
+
 	const DWORD dwThreadID = GetCurrentThreadId();
-	if (dwThreadID == TESMain::GetSingleton()->uiMainThreadID) [[unlikely]] {
-		DEBUG_MSG("[ %08X ] Pre-caching geometry \"%s\" with data %p on main thread", dwThreadID, GetGeometryName(apGeometry), GetModelData(apGeometry));
+#if 1
+	const bool bIsForcedImmediate = _bittestandreset(&reinterpret_cast<LONG&>(auiBonesPerPartition), IMMEDIATE_FLAG_BIT);
+	if (bIsForcedImmediate || dwThreadID == TESMain::GetSingleton()->uiMainThreadID) [[unlikely]] {
+		if (bIsForcedImmediate) {
+			DEBUG_MSG("[ %08X ] Forcibly pre-caching geometry \"%s\" with data %p on current thread", dwThreadID, GetGeometryName(apGeometry), GetModelData(apGeometry));
+		}
+		else {
+			DEBUG_MSG("[ %08X ] Pre-caching geometry \"%s\" with data %p on main thread", dwThreadID, GetGeometryName(apGeometry), GetModelData(apGeometry));
+		}
 		return PrecacheGeometry_ST(this, apGeometry, auiBonesPerPartition, auiBonesPerVertex, apShaderDeclaration);
 	}
+#endif
 
 	AcquireSRWLockExclusive(&kQueueLock);
 	DEBUG_MSG("[ %08X ] Queuing geometry \"%s\" with data %p for precaching", dwThreadID, GetGeometryName(apGeometry), GetModelData(apGeometry));
@@ -91,17 +101,17 @@ SPEC_NAKED void __fastcall PerformPrecache_ST(NiDX9Renderer* apThis) {
 		sub		esp, 0x24
 		push	ebx
 		push	ebp
-		push	0xE74125
-		retn
+		mov		eax, 0xE74125
+		jmp		eax
 	}
 }
 
 void GeometryPrecacheQueue::PerformPrecache_MT() {
 	const DWORD dwThreadID = GetCurrentThreadId();
+#if 1
 	if (dwThreadID == TESMain::GetSingleton()->uiMainThreadID) {
 		const bool bLocked = TryLockRenderer();
 		if (bLocked) {
-			DEBUG_MSG("[ %08X ] Main thread locked renderer for precaching", dwThreadID);
 			PerformPrecache_ST(this);
 			UnlockRenderer();
 			return;
@@ -110,6 +120,7 @@ void GeometryPrecacheQueue::PerformPrecache_MT() {
 			DEBUG_MSG("[ %08X ] Main thread failed to lock renderer for precaching", dwThreadID);
 		}
 	}
+#endif
 	SetEvent(hTaskEvent);
 }
 
@@ -125,78 +136,82 @@ void GeometryPrecacheQueue::StopProcessing() {
 	LockRenderer();
 }
 
-DWORD __stdcall GeometryPrecacheQueue::ThreadProc(LPVOID lpThreadParameter) {
-	const DWORD dwThreadID = GetCurrentThreadId();
+void GeometryPrecacheQueue::ProcessQueue() {
+	NiDX9Renderer* pRenderer = NiDX9Renderer::GetSingleton();
+
+	AcquireSRWLockShared(&kQueueLock);
+	const uint32_t uiQueueSize = kQueue.size();
+	ReleaseSRWLockShared(&kQueueLock);
+
+	bool bIsEmpty = uiQueueSize == 0;
+
 	BSScrapVector<NiPointer<NiObject>> kActiveObjects;
-	while (true) {
-		WaitForSingleObject(hPauseEvent, INFINITE);
-		NiDX9Renderer* pRenderer = NiDX9Renderer::GetSingleton();
-		if (!pRenderer) [[unlikely]]
-			continue;
+	if (uiQueueSize) {
+		kActiveObjects.reserve(uiQueueSize);
+		DEBUG_MSG("\n[ %08X ] Pre-caching %i objects in queue", dwPrecacheThreadID, uiQueueSize);
+	}
 
-		AcquireSRWLockShared(&kQueueLock);
-		bool bIsEmpty = kQueue.empty();
-		ReleaseSRWLockShared(&kQueueLock);
-
-		if (bIsEmpty)
-			WaitForSingleObject(hTaskEvent, INFINITE);
-
-		AcquireSRWLockShared(&kQueueLock);
-		bIsEmpty = kQueue.empty();
-		if (!bIsEmpty) [[likely]] {
-			const uint32_t uiQueueSize = kQueue.size();
-			kActiveObjects.reserve(uiQueueSize);
-			DEBUG_MSG("[ %08X ] Pre-caching %i objects in queue", dwThreadID, uiQueueSize);
-		}
-		ReleaseSRWLockShared(&kQueueLock);
-
+	while (!bIsEmpty && WaitForSingleObject(hPauseEvent, INFINITE) == WAIT_OBJECT_0) {
 		bIsProcessing = true;
-		while (!bIsEmpty && WaitForSingleObject(hPauseEvent, INFINITE) == WAIT_OBJECT_0) {
-			AcquireSRWLockExclusive(&kQueueLock);
-			if (!kQueue.empty()) {
-				const QueuedObject& rObject = kQueue.back();
+		AcquireSRWLockExclusive(&kQueueLock);
+		if (!kQueue.empty()) {
+			const QueuedObject rObject = std::move(kQueue.back());
+			kQueue.pop_back();
+			ReleaseSRWLockExclusive(&kQueueLock);
 
-				ASSUME_ASSERT(rObject.spGeometry);
-				ASSUME_ASSERT(rObject.spGeometry->IsGeometry());
-				ASSUME_ASSERT(rObject.pGeometryData);
+			ASSUME_ASSERT(rObject.spGeometry);
+			ASSUME_ASSERT(rObject.spGeometry->IsGeometry());
+			ASSUME_ASSERT(rObject.spGeometryData);
 
-				kActiveObjects.push_back(rObject.spGeometry);
+			kActiveObjects.push_back(rObject.spGeometry);
 
-				DEBUG_MSG("[ %08X ] Pre-caching geometry \"%s\" with data %p", dwThreadID, GetGeometryName(rObject.spGeometry), rObject.pGeometryData);
+			DEBUG_MSG("[ %08X ] Pre-caching geometry \"%s\" with data %p", dwPrecacheThreadID, GetGeometryName(rObject.spGeometry), rObject.spGeometryData);
 
-				PrecacheGeometry_ST(pRenderer, rObject.spGeometry, rObject.uiBonesPerPartition, rObject.uiBonesPerVertex, rObject.pShaderDeclaration);
-
-				kQueue.pop_back();
-			}
-			bIsEmpty = kQueue.empty();
+			PrecacheGeometry_ST(pRenderer, rObject.spGeometry, rObject.uiBonesPerPartition, rObject.uiBonesPerVertex, rObject.pShaderDeclaration);
+		}
+		else {
 			ReleaseSRWLockExclusive(&kQueueLock);
 		}
-		bIsProcessing = false;
+		bIsEmpty = kQueue.empty();
+	}
 
-		if (InterlockedCompareExchange(&pRenderer->uiPrePackObjectCount, 0, 0) && WaitForSingleObject(hPauseEvent, INFINITE) == WAIT_OBJECT_0) {
-			DEBUG_MSG("[ %08X ] Pre-caching %i objects in pre-pack list", pRenderer->uiPrePackObjectCount, dwThreadID);
-			PerformPrecache_ST(pRenderer);
-		}
+	if (InterlockedCompareExchange(&pRenderer->uiPrePackObjectCount, 0, 0) && WaitForSingleObject(hPauseEvent, INFINITE) == WAIT_OBJECT_0) {
+		DEBUG_MSG("\n[ %08X ] Pre-caching %i objects in pre-pack list", dwPrecacheThreadID, pRenderer->uiPrePackObjectCount);
+		PerformPrecache_ST(pRenderer);
+	}
 
-		kActiveObjects.clear();
-		kActiveObjects.shrink_to_fit();
+	for (auto& rObject : kActiveObjects) {
+		AddObjectToGarbage(rObject);
+	}
+
+	bIsProcessing = false;
+}
+
+DWORD __stdcall GeometryPrecacheQueue::ThreadProc(LPVOID lpThreadParameter) {
+	while (true) {
+		WaitForSingleObject(hPauseEvent, INFINITE);
+
+		WaitForSingleObject(hTaskEvent, INFINITE);
+
+		ProcessQueue();
 	}
 
 	return 0;
 }
 
-bool GeometryPrecacheQueue::InitializeThread() {
+HookUtils::CallDetour kShaderInitDetour;
+void GeometryPrecacheQueue::InitializeThread() {
+	CdeclCall(kShaderInitDetour);
 	hTaskEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
 	hPauseEvent = CreateEvent(nullptr, TRUE, TRUE, nullptr); 
 
-	hThread = CreateThread(nullptr, 0x10000, ThreadProc, nullptr, 0, nullptr);
-	if (hThread) {
+	hPrecacheThread = CreateThread(nullptr, 0x10000, ThreadProc, nullptr, 0, &dwPrecacheThreadID);
+	if (hPrecacheThread) [[likely]] {
 		wchar_t cThreadName[32];
 		_snwprintf_s(cThreadName, sizeof(cThreadName), L"[NVTF] Geometry Precache Queue");
-		SetThreadDescription(hThread, cThreadName);
-		return true;
+		SetThreadDescription(hPrecacheThread, cThreadName);
 	}
-	else {
+	else [[unlikely]] {
 		assert(false);
 
 		if (hTaskEvent) {
@@ -208,6 +223,22 @@ bool GeometryPrecacheQueue::InitializeThread() {
 			CloseHandle(hPauseEvent);
 			hPauseEvent = nullptr;
 		}
-		return false;
 	}
+}
+
+void GeometryPrecacheQueue::InitHooks() {
+	kShaderInitDetour.ReplaceCall(0x86B066, InitializeThread);
+
+	kPrecacheGeometryDetour.ReplaceVirtualFunc(0x10EE5A8, &PrecacheGeometry_MT);
+	HookUtils::WriteRelJump(0xE74120, &PerformPrecache_MT);
+
+	kPurgeGeometryDataDetour.ReplaceVirtualFunc(0x10EE5AC, &PurgeGeometryData);
+
+	HookUtils::ReplaceCall(0x86FF94, &StopProcessing);
+	HookUtils::ReplaceCall(0x870594, &StartProcessing);
+}
+
+GeometryPrecacheQueue::QueuedObject::~QueuedObject() {
+	AddObjectToGarbage(spGeometry);
+	AddObjectToGarbage(spGeometryData);
 }
