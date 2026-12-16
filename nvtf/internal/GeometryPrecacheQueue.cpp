@@ -36,12 +36,12 @@ void __fastcall AddObjectToGarbage(NiObject* apObject) {
 	}
 }
 
-HookUtils::VirtFuncDetour kPrecacheGeometryDetour;
+static HookUtils::VirtFuncDetour kPrecacheGeometryDetour;
 bool __fastcall PrecacheGeometry_ST(NiDX9Renderer* apThis, NiObject* apGeometry, uint32_t auiBonesPerPartition, uint32_t auiBonesPerVertex, NiD3DShaderDeclaration* apShaderDeclaration) {
 	return ThisCall<bool>(kPrecacheGeometryDetour, apThis, apGeometry, auiBonesPerPartition, auiBonesPerVertex, apShaderDeclaration);
 }
 
-HookUtils::VirtFuncDetour kPurgeGeometryDataDetour;
+static HookUtils::VirtFuncDetour kPurgeGeometryDataDetour;
 void GeometryPrecacheQueue::PurgeGeometryData(NiObject* apGeomData) {
 	const DWORD dwThreadID = GetCurrentThreadId();
 	if (bIsProcessing) [[unlikely]] {
@@ -125,15 +125,17 @@ void GeometryPrecacheQueue::PerformPrecache_MT() {
 }
 
 // Runs after the frame has been rendered - this is where we can do our precaching
+static HookUtils::CallDetour kUnlockRendererDetour;
 void GeometryPrecacheQueue::StartProcessing() {
-	UnlockRenderer();
+	ThisCall(kUnlockRendererDetour, this);
 	SetEvent(hPauseEvent);
 }
 
 // Runs before the frame is rendered - we cannot do precaching while the frame is being rendered
+static HookUtils::CallDetour kLockRendererDetour;
 void GeometryPrecacheQueue::StopProcessing() {
 	ResetEvent(hPauseEvent);
-	LockRenderer();
+	ThisCall(kLockRendererDetour, this);
 }
 
 void GeometryPrecacheQueue::ProcessQueue() {
@@ -234,8 +236,8 @@ void GeometryPrecacheQueue::InitHooks() {
 
 	kPurgeGeometryDataDetour.ReplaceVirtualFunc(0x10EE5AC, &PurgeGeometryData);
 
-	HookUtils::ReplaceCall(0x86FF94, &StopProcessing);
-	HookUtils::ReplaceCall(0x870594, &StartProcessing);
+	kLockRendererDetour.ReplaceCall(0x86FF94, &StopProcessing);
+	kUnlockRendererDetour.ReplaceCall(0x870594, &StartProcessing);
 }
 
 GeometryPrecacheQueue::QueuedObject::~QueuedObject() {
