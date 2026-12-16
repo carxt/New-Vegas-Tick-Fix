@@ -13,6 +13,10 @@ public:
 
 	uint32_t m_uiRefCount;
 
+	uint32_t GetRefCount() const {
+		return m_uiRefCount;
+	}
+
 	// GAME - 0x40F6E0
 	void IncRefCount() {
 		InterlockedIncrement(&m_uiRefCount);
